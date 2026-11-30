@@ -36,6 +36,7 @@ This folder contains the core technical documentation for ArbiterOS Kernel desig
 2. `ArbiterOS-Kernel/README.md`
 
 ### 5) Operate and Inspect Governance in UI
+- [新版 ArbiterOS 更新与快速启动](sandbox_quickstart_zh.md) — 更新内容、ArbiterOS/Codex 启动、联网方式与后续计划。
 1. `visualization.md`
 2. `kernel.md`
 - [Managed agent sandbox / 独立沙箱与初始限制](managed_sandbox.md) — Docker runtime, initial permissions, launch commands, and real-container verification.
