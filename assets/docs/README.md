@@ -38,3 +38,4 @@ This folder contains the core technical documentation for ArbiterOS Kernel desig
 ### 5) Operate and Inspect Governance in UI
 1. `visualization.md`
 2. `kernel.md`
+- [Managed agent sandbox / 独立沙箱与初始限制](managed_sandbox.md) — Docker runtime, initial permissions, launch commands, and real-container verification.

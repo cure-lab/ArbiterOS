@@ -233,7 +233,7 @@ def _rewrite_responses_input_item(
     out = dict(item)
     changed = False
     hits: list[dict[str, Any]] = []
-    for key in ("content", "output", "arguments"):
+    for key in ("content", "output", "arguments", "input"):
         field_changed, field_hits = _rewrite_item_field(
             out,
             key,

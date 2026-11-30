@@ -208,3 +208,14 @@ Example snippet (full example: `config_example/openclaw.json`):
 }
 ```
 
+
+
+## Managed agent sandbox (phase 1)
+
+Run Codex inside an ArbiterOS-owned container with initial filesystem, network, and resource restrictions. The existing Gateway, policies, TUI, and traces remain in use. See [setup and boundary tests](../assets/docs/managed_sandbox.md).
+
+```bash
+uv run python -m arbiteros_kernel.runtime doctor
+uv run python -m arbiteros_kernel.runtime build
+uv run python -m arbiteros_kernel.runtime run sandbox_profiles/codex.local.json
+```

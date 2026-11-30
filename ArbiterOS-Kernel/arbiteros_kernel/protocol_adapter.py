@@ -275,8 +275,8 @@ def extract_text_from_responses_output(response_dump: Any) -> str:
     return "\n".join(parts)
 
 
-def _normalize_responses_function_call_item(item: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Map OpenAI Responses ``function_call`` output item to chat ``tool_calls`` entry."""
+def _normalize_responses_tool_call_item(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Map local Responses tool calls to the shared policy representation."""
     call_id = item.get("call_id")
     if not isinstance(call_id, str) or not call_id.strip():
         raw_id = item.get("id")
@@ -286,18 +286,51 @@ def _normalize_responses_function_call_item(item: dict[str, Any]) -> Optional[di
     fn_name = item.get("name")
     if not isinstance(fn_name, str) or not fn_name.strip():
         return None
-    raw_args = item.get("arguments")
+    # Canonical policy representation: custom input is a JSON string field so
+    # the existing argument scanner and instruction builder see the full patch.
+    is_custom = item.get("type") == "custom_tool_call"
+    raw_args = {"input": item.get("input", "")} if is_custom else item.get("arguments")
     if isinstance(raw_args, dict):
         fn_args = json.dumps(raw_args, ensure_ascii=False)
     elif isinstance(raw_args, str):
         fn_args = raw_args
     else:
         fn_args = "{}"
-    return {
+    call = {
         "id": call_id.strip(),
         "type": "function",
         "function": {"name": fn_name.strip(), "arguments": fn_args},
     }
+    protocol = {}
+    if is_custom:
+        protocol["responses_type"] = "custom_tool_call"
+    if isinstance(item.get("namespace"), str):
+        protocol["namespace"] = item["namespace"]
+    if protocol:
+        call["provider_specific_fields"] = protocol
+    return call
+
+
+def canonical_tool_call_to_responses_item(call: dict[str, Any]) -> dict[str, Any]:
+    """Restore the wire type using only post-policy arguments, never raw input."""
+    fn = call["function"]
+    protocol = call.get("provider_specific_fields") or {}
+    custom = protocol.get("responses_type") == "custom_tool_call"
+    call_id = call["id"]
+    item = {"type": "custom_tool_call" if custom else "function_call",
+            "id": ("ctc_" if custom else "fc_") + call_id,
+            "call_id": call_id, "name": fn["name"], "status": "completed"}
+    args = fn.get("arguments", "{}")
+    if custom:
+        decoded = json.loads(args) if isinstance(args, str) else args
+        if not isinstance(decoded, dict) or not isinstance(decoded.get("input"), str):
+            raise ValueError("Custom tool call must contain a string input after policy processing")
+        item["input"] = decoded["input"]
+    else:
+        item["arguments"] = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+    if isinstance(protocol.get("namespace"), str):
+        item["namespace"] = protocol["namespace"]
+    return item
 
 
 def extract_tool_calls_from_responses_output(response_dump: Any) -> list[dict[str, Any]]:
@@ -310,9 +343,9 @@ def extract_tool_calls_from_responses_output(response_dump: Any) -> list[dict[st
     for item in output:
         if not isinstance(item, dict):
             continue
-        if str(item.get("type") or "").strip() != "function_call":
+        if str(item.get("type") or "").strip() not in {"function_call", "custom_tool_call"}:
             continue
-        normalized = _normalize_responses_function_call_item(item)
+        normalized = _normalize_responses_tool_call_item(item)
         if normalized is not None:
             tool_calls.append(normalized)
     return tool_calls
@@ -382,7 +415,7 @@ def apply_stripped_tool_calls_to_responses_dump(
         if not isinstance(item, dict):
             updated_output.append(item)
             continue
-        if str(item.get("type") or "").strip() != "function_call":
+        if str(item.get("type") or "").strip() not in {"function_call", "custom_tool_call"}:
             updated_output.append(item)
             continue
         new_args = _match_tool_call_arguments_for_responses_item(item, by_id)
@@ -390,8 +423,11 @@ def apply_stripped_tool_calls_to_responses_dump(
             updated_output.append(item)
             continue
         item_copy = dict(item)
-        if item_copy.get("arguments") != new_args:
-            item_copy["arguments"] = new_args
+        field = "input" if item.get("type") == "custom_tool_call" else "arguments"
+        if field == "input":
+            new_args = json.loads(new_args)["input"]
+        if item_copy.get(field) != new_args:
+            item_copy[field] = new_args
             changed = True
         updated_output.append(item_copy)
     if not changed:
@@ -832,6 +868,24 @@ def apply_canonical_message_to_response(
             return response
 
         response_dump = _coerce_response_dump(response)
+        if isinstance(response_dump.get("output"), list):
+            # Rebuild governed output; removed calls must not survive in the raw
+            # response, and custom inputs must use the policy-rewritten text.
+            output = [item for item in response_dump["output"]
+                      if isinstance(item, dict) and item.get("type") == "reasoning"]
+            text = extract_text_from_message_content(msg_dict.get("content"))
+            if text:
+                output.append({"type": "message", "id": "msg_arbiteros", "role": "assistant",
+                               "status": "completed", "content": [
+                                   {"type": "output_text", "text": text, "annotations": []}]})
+            output.extend(canonical_tool_call_to_responses_item(tc)
+                          for tc in msg_dict.get("tool_calls") or [])
+            if isinstance(response, dict):
+                return {**response, "output": output, "output_text": text}
+            if hasattr(response, "model_copy"):
+                return response.model_copy(update={"output": output, "output_text": text})
+            response.output = output
+            return response
         tool_calls = msg_dict.get("tool_calls")
         if isinstance(tool_calls, list) and tool_calls:
             updated_dump = apply_stripped_tool_calls_to_responses_dump(
@@ -888,6 +942,9 @@ def apply_canonical_message_to_response(
             except Exception:
                 pass
     except Exception:
+        if isinstance(_coerce_response_dump(response).get("output"), list):
+            # Never fall back to unreviewed tool input on conversion failure.
+            raise
         return response
     return response
 
@@ -924,7 +981,7 @@ def extract_stream_chunk_dump_and_event_type(
 def _ingest_responses_output_item(tracker: ResponsesStreamTracker, item: Any) -> None:
     if not isinstance(item, dict):
         return
-    if str(item.get("type") or "").strip() != "function_call":
+    if str(item.get("type") or "").strip() not in {"function_call", "custom_tool_call"}:
         return
     call_id = item.get("call_id") or item.get("id")
     if not isinstance(call_id, str) or not call_id.strip():
@@ -933,8 +990,9 @@ def _ingest_responses_output_item(tracker: ResponsesStreamTracker, item: Any) ->
     for existing in tracker.function_call_items:
         existing_id = existing.get("call_id") or existing.get("id")
         if isinstance(existing_id, str) and existing_id.strip() == key:
-            if isinstance(item.get("arguments"), str) and item.get("arguments"):
-                existing["arguments"] = item.get("arguments")
+            field = "input" if item.get("type") == "custom_tool_call" else "arguments"
+            if isinstance(item.get(field), str):
+                existing[field] = item[field]
             if isinstance(item.get("name"), str) and item.get("name"):
                 existing["name"] = item.get("name")
             return
@@ -952,9 +1010,12 @@ def update_responses_tracker_from_chunk(
     if event_type in {"response.output_item.done", "response.output_item.added"}:
         item = chunk_dump.get("item")
         _ingest_responses_output_item(tracker, item)
-    if event_type == "response.function_call_arguments.done":
+    if event_type in {"response.function_call_arguments.done", "response.custom_tool_call_input.done",
+                       "response.custom_tool_call_input.delta"}:
         item_id = chunk_dump.get("item_id")
-        arguments = chunk_dump.get("arguments")
+        field = "input" if "custom_tool_call_input" in event_type else "arguments"
+        is_delta = event_type.endswith(".delta")
+        arguments = chunk_dump.get("delta" if is_delta else field)
         if isinstance(item_id, str) and isinstance(arguments, str):
             for existing in tracker.function_call_items:
                 raw_id = existing.get("id")
@@ -963,7 +1024,7 @@ def update_responses_tracker_from_chunk(
                 if isinstance(call_id, str) and call_id.strip():
                     matched = matched or item_id == f"fc_{call_id.strip()}"
                 if matched:
-                    existing["arguments"] = arguments
+                    existing[field] = (existing.get(field, "") + arguments) if is_delta else arguments
                     break
     if event_type == "response.completed":
         response_obj = chunk_dump.get("response")
@@ -1054,7 +1115,7 @@ def finalize_responses_stream(
         tool_calls = extract_tool_calls_from_responses_output(completed_response_obj)
     if not tool_calls and tracker.function_call_items:
         for item in tracker.function_call_items:
-            normalized = _normalize_responses_function_call_item(item)
+            normalized = _normalize_responses_tool_call_item(item)
             if normalized is not None:
                 tool_calls.append(normalized)
 

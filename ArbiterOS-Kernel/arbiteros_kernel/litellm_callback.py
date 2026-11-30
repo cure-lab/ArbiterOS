@@ -84,6 +84,7 @@ from arbiteros_kernel.trace_roles import (
 from arbiteros_kernel.precall_policy_check import check_precall_policy
 from arbiteros_kernel.protocol_adapter import (
     ResponsesStreamTracker as _ResponsesStreamTracker,
+    canonical_tool_call_to_responses_item as _pa_tool_call_to_responses_item,
     apply_canonical_message_to_response as _apply_canonical_message_to_response,
     build_synthetic_responses_completed_event as _pa_build_synthetic_responses_completed_event,
     extract_all_user_messages_from_request as _pa_extract_all_user_messages_from_request,
@@ -2606,7 +2607,7 @@ def _collect_prior_tool_call_ids_from_responses_input(
         if not isinstance(item, dict):
             continue
         item_type = str(item.get("type") or "").strip()
-        if item_type == "function_call":
+        if item_type in {"function_call", "custom_tool_call"}:
             call_id = item.get("call_id")
             name = item.get("name")
             name_str = str(name).strip() if isinstance(name, str) else ""
@@ -2615,7 +2616,7 @@ def _collect_prior_tool_call_ids_from_responses_input(
                 if s not in seen:
                     seen.add(s)
                     out.append((s, name_str))
-        elif item_type == "function_call_output":
+        elif item_type in {"function_call_output", "custom_tool_call_output"}:
             call_id = item.get("call_id")
             if isinstance(call_id, str) and call_id.strip() and call_id.strip() not in seen:
                 s = call_id.strip()
@@ -5288,7 +5289,7 @@ def _extract_tool_results_from_responses_input(input_payload: Any) -> list[dict]
     for idx, item in enumerate(input_payload):
         if not isinstance(item, dict):
             continue
-        if str(item.get("type") or "").strip() != "function_call_output":
+        if str(item.get("type") or "").strip() not in {"function_call_output", "custom_tool_call_output"}:
             continue
         call_id = item.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip():
@@ -5321,14 +5322,15 @@ def _extract_tool_call_details_from_responses_input(
     for item in input_payload:
         if not isinstance(item, dict):
             continue
-        if str(item.get("type") or "").strip() != "function_call":
+        if str(item.get("type") or "").strip() not in {"function_call", "custom_tool_call"}:
             continue
         call_id = item.get("call_id")
         if not isinstance(call_id, str) or not call_id.strip():
             continue
         name = item.get("name")
         tool_name = name.strip() if isinstance(name, str) and name.strip() else "unknown_tool"
-        raw_arguments = item.get("arguments")
+        raw_arguments = ({"input": item.get("input", "")}
+                         if item.get("type") == "custom_tool_call" else item.get("arguments"))
         parsed_arguments: Any = None
         if isinstance(raw_arguments, str):
             parsed_arguments = _safe_json_loads(raw_arguments)
@@ -9789,7 +9791,7 @@ def _inject_ref_markers_into_responses_input(
                         ),
                     }
                     modified = True
-        elif item_type == "function_call_output":
+        elif item_type in {"function_call_output", "custom_tool_call_output"}:
             call_id = item.get("call_id")
             if not isinstance(call_id, str) or not call_id.strip():
                 continue
@@ -9921,6 +9923,10 @@ class MyCustomHandler(CustomLogger):
     ) -> Optional[
         Union[Exception, str, dict]
     ]:  # raise exception if invalid, return a str for the user to receive - if rejected, or return a modified dictionary for passing into litellm
+        # Runtime identity is authenticated outside the agent; preserve existing policy flow.
+        from arbiteros_kernel.runtime.identity import bind_runtime_identity
+
+        sandbox_instance_id = bind_runtime_identity(data)
         if is_depends_on_sidecar_internal_request(data):
             return data
         _m = data.get("model")
@@ -10018,6 +10024,11 @@ class MyCustomHandler(CustomLogger):
             register_trace(state.trace_id if state is not None else None)
         except Exception:
             pass
+
+        if sandbox_instance_id and state is not None:
+            from arbiteros_kernel.runtime.identity import record_trace
+
+            record_trace(sandbox_instance_id, state.trace_id)
 
         # Scheme-B said/done index: map agent session keys → trace_id (additive only).
         try:
@@ -11261,6 +11272,8 @@ class MyCustomHandler(CustomLogger):
                     "post_call_stream_responses_post_hook_error",
                     {"error": repr(post_exc)},
                 )
+                # Governance failures must not release the original tool call.
+                raise
 
             post_canonical = _to_canonical_assistant_message(post_processed_response)
             post_msg_dict = (
@@ -11444,88 +11457,67 @@ class MyCustomHandler(CustomLogger):
                     ensure_ascii=False,
                     default=str,
                 )
-            content_part_done_event = {
-                "type": "response.content_part.done",
-                "response_id": final_response_id,
-                "output_index": output_index,
-                "item_id": final_item_id,
-                "content_index": 0,
-                "part": {
-                    "type": "output_text",
-                    "text": final_text if isinstance(final_text, str) else "",
-                    "annotations": [],
-                },
-            }
-            yield json.dumps(
-                content_part_done_event,
-                ensure_ascii=False,
-                default=str,
-            )
-            output_item_done_event = {
-                "type": "response.output_item.done",
-                "response_id": final_response_id,
-                "output_index": output_index,
-                "item": {
-                    "type": "message",
-                    "id": final_item_id,
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "output_text",
-                            "text": final_text if isinstance(final_text, str) else "",
-                            "annotations": [],
-                        }
-                    ],
-                },
-            }
-            yield json.dumps(
-                output_item_done_event,
-                ensure_ascii=False,
-                default=str,
-            )
-            final_output_items.append(
-                {
-                    "type": "message",
-                    "id": final_item_id,
-                    "status": "completed",
-                    "role": "assistant",
-                    "content": [
-                        {
-                            "type": "output_text",
-                            "text": final_text if isinstance(final_text, str) else "",
-                            "annotations": [],
-                        }
-                    ],
+                content_part_done_event = {
+                    "type": "response.content_part.done",
+                    "response_id": final_response_id,
+                    "output_index": output_index,
+                    "item_id": final_item_id,
+                    "content_index": 0,
+                    "part": {
+                        "type": "output_text",
+                        "text": final_text if isinstance(final_text, str) else "",
+                        "annotations": [],
+                    },
                 }
-            )
-            output_index += 1
+                yield json.dumps(
+                    content_part_done_event,
+                    ensure_ascii=False,
+                    default=str,
+                )
+                output_item_done_event = {
+                    "type": "response.output_item.done",
+                    "response_id": final_response_id,
+                    "output_index": output_index,
+                    "item": {
+                        "type": "message",
+                        "id": final_item_id,
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": final_text if isinstance(final_text, str) else "",
+                                "annotations": [],
+                            }
+                        ],
+                    },
+                }
+                yield json.dumps(
+                    output_item_done_event,
+                    ensure_ascii=False,
+                    default=str,
+                )
+                final_output_items.append(
+                    {
+                        "type": "message",
+                        "id": final_item_id,
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": final_text if isinstance(final_text, str) else "",
+                                "annotations": [],
+                            }
+                        ],
+                    }
+                )
+                output_index += 1
             for tc_idx, tc in enumerate(final_tool_calls, start=1):
-                fn = tc.get("function") if isinstance(tc, dict) else None
-                fn_name = (
-                    fn.get("name")
-                    if isinstance(fn, dict) and isinstance(fn.get("name"), str)
-                    else "unknown_tool"
-                )
-                fn_args = (
-                    fn.get("arguments")
-                    if isinstance(fn, dict) and isinstance(fn.get("arguments"), str)
-                    else "{}"
-                )
-                tc_call_id = (
-                    tc.get("id")
-                    if isinstance(tc, dict) and isinstance(tc.get("id"), str)
-                    else f"call_arbiteros_{tc_idx}_{now_token}"
-                )
-                function_item_id = f"fc_{tc_call_id}"
-                function_item = {
-                    "type": "function_call",
-                    "id": function_item_id,
-                    "call_id": tc_call_id,
-                    "name": fn_name,
-                    "arguments": fn_args,
-                    "status": "completed",
-                }
+                function_item = _pa_tool_call_to_responses_item(tc)
+                function_item_id = function_item["id"]
+                is_custom_call = function_item["type"] == "custom_tool_call"
+                payload_field = "input" if is_custom_call else "arguments"
                 function_item_added_event = {
                     "type": "response.output_item.added",
                     "response_id": final_response_id,
@@ -11538,11 +11530,12 @@ class MyCustomHandler(CustomLogger):
                     default=str,
                 )
                 fn_args_done_event = {
-                    "type": "response.function_call_arguments.done",
+                    "type": ("response.custom_tool_call_input.done" if is_custom_call
+                             else "response.function_call_arguments.done"),
                     "response_id": final_response_id,
                     "item_id": function_item_id,
                     "output_index": output_index,
-                    "arguments": fn_args,
+                    payload_field: function_item[payload_field],
                 }
                 yield json.dumps(
                     fn_args_done_event,

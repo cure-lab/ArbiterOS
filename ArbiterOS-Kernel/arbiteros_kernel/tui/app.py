@@ -87,6 +87,7 @@ class ArbiterTuiApp:
                 "[bold]role[/bold]  |  "
                 "[bold]g[/bold]/[bold]graph[/bold]  |  "
                 "[bold]attach <trace_id>[/bold]  |  "
+                "[bold]sb list/config/set/status/stop[/bold] (managed sandboxes)  |  "
                 "[bold]sw[/bold] (sandbox wizard)  |  [bold]quit[/bold] (q)\n"
                 "If policy or said/done needs your decision, [bold]attach[/bold] that trace and answer "
                 "[bold]Y[/bold]/[bold]N[/bold] inside it "
@@ -497,6 +498,19 @@ class ArbiterTuiApp:
         if lower == "role":
             self.cmd_role()
             return True
+        if lower == "sb" or lower.startswith("sb "):
+            from arbiteros_kernel.runtime.__main__ import main as sandbox_main
+
+            try:
+                parts = shlex.split(line)[1:]
+                if parts and parts[0] in {"list", "status", "stop", "logs", "doctor", "config", "set"}:
+                    sandbox_main(parts)
+                else:
+                    self.console.print("sb list | sb config <id> | sb set <id> field=value | sb status <id> | sb stop <id> | sb logs <id>")
+                    self.console.print("Launch in a second terminal: python -m arbiteros_kernel.runtime run <profile.json>")
+            except (ValueError, SystemExit):
+                self.console.print("Invalid sandbox command; use sb for help.")
+            return True
         if lower in {"sw", "sandbox", "sandbox_wizard"}:
             from arbiteros_kernel.tui.sandbox import run_sandbox_wizard_menu
 
@@ -512,7 +526,7 @@ class ArbiterTuiApp:
                 return self.attach_loop()
             return True
         self.console.print(
-            "[dim]Unknown command. Try list, bg, role, g/graph, attach <trace_id>, sw, quit.[/dim]"
+            "[dim]Unknown command. Try list, bg, role, g/graph, attach <trace_id>, sb, sw, quit.[/dim]"
         )
         return True
 

@@ -215,3 +215,5 @@ log/
 
 # macOS
 .DS_Store
+# Local managed-sandbox profiles
+sandbox_profiles/*.local.json

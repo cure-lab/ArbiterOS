@@ -1,0 +1,14 @@
+{
+  "workspace": "/absolute/path/to/your/project",
+  "model": "gpt-5.5;codex",
+  "protected_paths": ["important.json"],
+  "workspace_read_only": false,
+  "allowed_hosts": [],
+  "allowed_ports": [443],
+  "gateway_url": "http://host.docker.internal:4000",
+  "memory_mb": 2048,
+  "cpus": 2,
+  "pids": 256,
+  "tmp_mb": 256,
+  "home_mb": 256
+}

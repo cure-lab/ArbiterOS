@@ -1,0 +1,7 @@
+seccomp.json is the unmodified Docker/Moby default seccomp profile from:
+https://github.com/moby/moby/blob/v24.0.6/profiles/seccomp/default.json
+Copyright Moby contributors. Licensed under the Apache License, Version 2.0.
+See the repository LICENSE at ../../../../LICENSE.
+
+The profile is explicitly supplied to both containers. ArbiterOS does not rely
+on the daemon's global default, which may be configured as unconfined.

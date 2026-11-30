@@ -36,6 +36,10 @@ run.parallel = ["mlflow", "litellm"]
 [tool.poe.tasks.litellm]
 sequence = ["warm-skills", "litellm-proxy"]
 
+[tool.poe.tasks.sandbox]
+cmd = "python -m arbiteros_kernel.runtime ${sandbox_args}"
+args = [{ name = "sandbox_args", positional = true, multiple = true }]
+
 [tool.poe.tasks.arbiteros]
 cmd = "uv run python -m arbiteros_kernel.tui"
 

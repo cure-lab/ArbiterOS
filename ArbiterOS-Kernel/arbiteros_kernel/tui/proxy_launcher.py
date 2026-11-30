@@ -31,18 +31,13 @@ def _port_open(host: str, port: int, timeout: float = 1.0) -> bool:
 
 
 def _http_ready(base_url: str, timeout: float = 1.0) -> bool:
-    for suffix in ("/health", "/health/liveliness", "/"):
-        url = base_url.rstrip("/") + suffix
-        try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
-                if 200 <= resp.status < 500:
-                    return True
-        except urllib.error.HTTPError as exc:
-            if exc.code < 500:
-                return True
-        except Exception:
-            continue
-    return False
+    # Local readiness must not use shell proxies or probe paid upstream models.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(base_url.rstrip("/") + "/health/liveliness", timeout=timeout) as resp:
+            return 200 <= resp.status < 300
+    except (OSError, urllib.error.URLError):
+        return False
 
 
 def is_proxy_ready(host: str = "127.0.0.1", port: int = 4000) -> bool:
@@ -57,9 +52,12 @@ def wait_for_proxy(
     port: int = 4000,
     timeout_sec: float = 180.0,
     poll_sec: float = 0.5,
+    process: Optional[subprocess.Popen[str]] = None,
 ) -> bool:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            return False
         if is_proxy_ready(host=host, port=port):
             return True
         time.sleep(poll_sec)
@@ -219,7 +217,7 @@ def ensure_proxy_running(
         proc = start_proxy(port=port)
         if on_status:
             on_status("Waiting for proxy to become ready…")
-        ready = wait_for_proxy(host=host, port=port)
+        ready = wait_for_proxy(host=host, port=port, process=proc.process)
         if not ready:
             if proc.process.poll() is not None and on_status:
                 on_status(
